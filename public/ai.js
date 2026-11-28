@@ -4,12 +4,20 @@
 const SETTINGS_KEY = 'codevideo.ai.v1';
 const HISTORY_KEY = 'codevideo.ai.chat.v1';
 const SKILLS_KEY = 'codevideo.ai.skills.v1';
-export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
+export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
+// Gateway menolak permintaan tanpa batas token bila saldo pas-pasan, dan model
+// reasoning tanpa batas bisa berpikir melewati batas waktu fungsi server.
+export const MAX_OUTPUT_TOKENS = 4096;
 export const MAX_SKILL_BYTES = 64 * 1024;
 const MAX_HISTORY = 40;
-// The proxy sends a keep-alive comment every few seconds, so a long silence
-// here means the connection is dead rather than the model still thinking.
-const SILENCE_LIMIT_MS = 120000;
+// The proxy sends a keep-alive comment every 15 seconds, so silence longer than
+// that means a dead connection rather than a model still thinking. Panggilan
+// langsung dari ponsel tidak punya heartbeat, jadi batasnya sendiri: gagal
+// dalam 45 detik dengan alasan yang jelas lebih baik daripada menunggu kosong.
+const SERVER_CONNECT_MS = 60000;
+const SERVER_IDLE_MS = 45000;
+const DIRECT_CONNECT_MS = 45000;
+const DIRECT_IDLE_MS = 45000;
 
 export function readSettings() {
   const fallback = { baseUrl: '', apiKey: '', model: DEFAULT_MODEL };
@@ -57,18 +65,37 @@ export async function serverConfig() {
   }
 }
 
-// Device settings win when both fields are filled, so a wrong server default
-// can never block the chat; otherwise the server proxy takes over.
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'penyedia AI';
+  }
+}
+
+// Proxy server didahulukan begitu punya kunci: kunci tetap di server dan
+// sambungannya diberi heartbeat, jadi model yang lambat tidak memutus chat.
+// Kunci yang tersimpan di perangkat hanya dipakai bila server tidak siap,
+// misalnya di aplikasi Android tanpa backend.
 export async function resolveTransport() {
   const settings = readSettings();
-  const baseUrl = normalizeBaseUrl(settings.baseUrl);
-  if (settings.apiKey && baseUrl) {
-    return { mode: 'direct', model: settings.model || DEFAULT_MODEL, baseUrl, apiKey: settings.apiKey, label: 'perangkat' };
-  }
   const server = await serverConfig();
   if (server.configured) {
     return { mode: 'server', model: server.model || settings.model || DEFAULT_MODEL, label: 'server' };
   }
+
+  const baseUrl = normalizeBaseUrl(settings.baseUrl);
+  if (settings.apiKey && baseUrl) {
+    return {
+      mode: 'direct',
+      model: settings.model || DEFAULT_MODEL,
+      baseUrl,
+      host: hostOf(baseUrl),
+      apiKey: settings.apiKey,
+      label: 'perangkat',
+    };
+  }
+
   return { mode: 'none', model: settings.model || DEFAULT_MODEL };
 }
 
@@ -147,21 +174,28 @@ function apiTurn(item) {
   return { role: item.role, content: text || (hadImage ? 'Pengguna melampirkan gambar referensi.' : '') };
 }
 
-export async function streamChat({ messages, model, signal, onDelta, onReasoning }) {
-  const transport = await resolveTransport();
-  if (transport.mode === 'none') {
-    throw new Error('Belum ada kunci AI. Buka Pengaturan AI dan isi base URL serta API key.');
-  }
+function timeoutFailure(phase, ms, transport) {
+  const seconds = Math.round(ms / 1000);
+  let error;
 
-  let url;
-  const headers = { 'Content-Type': 'application/json' };
-  if (transport.mode === 'server') {
-    url = 'api/ai/chat';
+  if (phase === 'connect') {
+    error = transport.mode === 'server'
+      ? new Error(`Proxy AI tidak menjawab dalam ${seconds} detik. Coba lagi; bila tetap gagal, periksa Environment Variables Vercel (AI_API_KEY dan AI_BASE_URL).`)
+      : new Error(`${transport.host || 'Penyedia AI'} tidak menjawab dalam ${seconds} detik. Jaringan seluler sering memutus panggilan langsung ke penyedia AI; coba lagi atau pakai kunci lewat proxy server.`);
   } else {
-    url = `${transport.baseUrl}/chat/completions`;
-    headers.Authorization = `Bearer ${transport.apiKey}`;
+    error = new Error(`AI berhenti mengirim data selama ${seconds} detik. Coba lagi atau pilih permintaan yang lebih pendek.`);
   }
 
+  // Hanya permintaan yang belum mengirim satu token pun yang aman diulang.
+  error.retryable = phase === 'connect';
+  return error;
+}
+
+function isTransportError(error) {
+  return error?.name === 'AbortError' || error?.name === 'TypeError' || error?.name === 'FetchError';
+}
+
+async function chatOnce({ transport, url, headers, body, connectMs, idleMs, signal, onDelta, onReasoning }) {
   const controller = new AbortController();
   let stoppedByUser = false;
   const stop = () => {
@@ -173,42 +207,47 @@ export async function streamChat({ messages, model, signal, onDelta, onReasoning
     else signal.addEventListener('abort', stop, { once: true });
   }
 
-  let silenceTimer = null;
-  let silenceError = null;
-  const watchSilence = () => {
-    clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => {
-      silenceError = new Error(`AI tidak mengirim data selama ${Math.round(SILENCE_LIMIT_MS / 1000)} detik. Coba lagi atau pilih permintaan yang lebih pendek.`);
+  let watchdog = null;
+  let phase = 'connect';
+  let timeoutError = null;
+  const armWatchdog = (ms, nextPhase) => {
+    phase = nextPhase;
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => {
+      timeoutError = timeoutFailure(phase, ms, transport);
       controller.abort();
-    }, SILENCE_LIMIT_MS);
+    }, ms);
   };
-  watchSilence();
+  armWatchdog(connectMs, 'connect');
+
+  const explain = error => {
+    if (timeoutError) return timeoutError;
+    if (!isTransportError(error)) return error;
+    if (error?.name === 'AbortError') {
+      if (stoppedByUser) return error;
+      return timeoutFailure(phase, phase === 'connect' ? connectMs : idleMs, transport);
+    }
+
+    const network = new Error(transport.mode === 'server'
+      ? 'Tidak bisa menghubungi proxy AI. Periksa koneksi internet, lalu coba lagi.'
+      : `Tidak bisa menghubungi ${transport.host || 'penyedia AI'} dari browser ini. Jaringan atau pemblokir konten bisa menolaknya; coba lagi atau pakai kunci lewat proxy server.`);
+    network.retryable = true;
+    network.cause = error;
+    return network;
+  };
 
   try {
     let response;
     try {
-      response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: model || transport.model,
-          messages,
-          stream: true,
-          temperature: 0.7,
-        }),
-        signal: controller.signal,
-      });
+      response = await fetch(url, { method: 'POST', headers, body, signal: controller.signal });
     } catch (error) {
-      if (silenceError) throw silenceError;
-      if (error?.name === 'AbortError') {
-        if (stoppedByUser) throw error;
-        throw new Error('Waktu tunggu habis sebelum AI menjawab. Coba lagi.');
-      }
-      throw error;
+      throw explain(error);
     }
 
     if (!response.ok) throw new Error(await readError(response));
     if (!response.body) throw new Error('Penyedia AI mengirim respons tanpa isi.');
+
+    armWatchdog(idleMs, 'idle');
 
     const type = response.headers.get('content-type') || '';
     if (type.includes('application/json')) {
@@ -227,7 +266,7 @@ export async function streamChat({ messages, model, signal, onDelta, onReasoning
 
     try {
       for await (const line of sseLines(response.body)) {
-        watchSilence();
+        armWatchdog(idleMs, 'idle');
         // Proxy keep-alive comments and blank frames.
         if (line.startsWith(':')) continue;
         if (!line.startsWith('data:')) continue;
@@ -275,18 +314,77 @@ export async function streamChat({ messages, model, signal, onDelta, onReasoning
         if (choice.finish_reason) finishReason = choice.finish_reason;
       }
     } catch (error) {
-      if (silenceError) throw silenceError;
-      if (error?.name === 'AbortError') {
-        if (stoppedByUser) throw error;
-        throw new Error('Sambungan AI terputus sebelum jawaban selesai. Coba lagi.');
-      }
-      throw error;
+      throw explain(error);
     }
 
     return { text, reasoning, finishReason, notice };
   } finally {
-    clearTimeout(silenceTimer);
+    clearTimeout(watchdog);
     signal?.removeEventListener?.('abort', stop);
+  }
+}
+
+export async function streamChat({ messages, model, signal, onDelta, onReasoning }) {
+  const transport = await resolveTransport();
+  if (transport.mode === 'none') {
+    throw new Error('Belum ada kunci AI. Isi AI_API_KEY di Environment Variables server, atau buka Pengaturan AI dan isi base URL serta API key.');
+  }
+
+  let url;
+  const headers = { 'Content-Type': 'application/json' };
+  if (transport.mode === 'server') {
+    url = 'api/ai/chat';
+  } else {
+    url = `${transport.baseUrl}/chat/completions`;
+    headers.Authorization = `Bearer ${transport.apiKey}`;
+  }
+
+  const body = JSON.stringify({
+    model: model || transport.model,
+    messages,
+    stream: true,
+    temperature: 0.7,
+    max_tokens: MAX_OUTPUT_TOKENS,
+  });
+
+  const connectMs = transport.mode === 'server' ? SERVER_CONNECT_MS : DIRECT_CONNECT_MS;
+  const idleMs = transport.mode === 'server' ? SERVER_IDLE_MS : DIRECT_IDLE_MS;
+
+  let delivered = false;
+  const emitDelta = value => {
+    delivered = true;
+    onDelta?.(value);
+  };
+  const emitReasoning = value => {
+    delivered = true;
+    onReasoning?.(value);
+  };
+
+  // Satu percobaan ulang diam-diam saat sambungan mati sebelum ada token:
+  // jaringan seluler jauh lebih sering menjatuhkan permintaan pertama.
+  // Jawaban yang sudah mulai tampil tidak pernah diulang, jadi tidak ada teks ganda.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await chatOnce({
+        transport,
+        url,
+        headers,
+        body,
+        connectMs,
+        idleMs,
+        signal,
+        onDelta: emitDelta,
+        onReasoning: emitReasoning,
+      });
+    } catch (error) {
+      const canRetry = attempt === 0
+        && !delivered
+        && error?.retryable === true
+        && error?.name !== 'AbortError'
+        && !signal?.aborted;
+      if (!canRetry) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1200));
+    }
   }
 }
 

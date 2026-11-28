@@ -79,9 +79,10 @@ Set kunci di berkas `.env` (diabaikan git) atau variabel lingkungan:
 
 | Variabel | Arti |
 |---|---|
-| `AI_API_KEY` | Kunci penyedia AI |
-| `AI_BASE_URL` | Endpoint OpenAI-compatible milik penerbit kunci, tanpa `/` di akhir |
-| `AI_MODEL` | Default `deepseek-v4.1-flash-1017` |
+| `AI_API_KEY` | Kunci penyedia AI (kunci Runcomputer diawali `rc_live_`) |
+| `AI_BASE_URL` | Endpoint OpenAI-compatible milik penerbit kunci, tanpa `/` di akhir. Default `https://api.runcomputer.cloud/v1` |
+| `AI_MODEL` | Default `deepseek-v4.1-flash` |
+| `AI_MAX_TOKENS` | Batas token keluaran, default 4096. Gateway menagih dari perkiraan biaya sebesar angka ini: tanpa batas, permintaan bisa ditolak "saldo tidak mencukupi", dan model reasoning bisa berpikir melewati batas waktu fungsi |
 | `AI_TIMEOUT_MS` | Batas waktu satu permintaan, default 120000 (otomatis 55000 di Vercel) |
 | `AI_CONNECT_TIMEOUT_MS` | Batas tunggu jawaban pertama, default 45000 |
 | `AI_IDLE_TIMEOUT_MS` | Batas jeda antar potongan jawaban, default 60000 |
