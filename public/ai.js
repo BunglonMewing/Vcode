@@ -3,8 +3,13 @@
 
 const SETTINGS_KEY = 'codevideo.ai.v1';
 const HISTORY_KEY = 'codevideo.ai.chat.v1';
+const SKILLS_KEY = 'codevideo.ai.skills.v1';
 export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
+export const MAX_SKILL_BYTES = 64 * 1024;
 const MAX_HISTORY = 40;
+// The proxy sends a keep-alive comment every few seconds, so a long silence
+// here means the connection is dead rather than the model still thinking.
+const SILENCE_LIMIT_MS = 120000;
 
 export function readSettings() {
   const fallback = { baseUrl: '', apiKey: '', model: DEFAULT_MODEL };
@@ -68,8 +73,8 @@ export async function resolveTransport() {
 }
 
 function describeStatus(transport) {
-  if (transport.mode === 'server') return { ready: true, text: `AI siap · proxy server · ${transport.model}` };
-  if (transport.mode === 'direct') return { ready: true, text: `AI siap · perangkat · ${transport.model}` };
+  if (transport.mode === 'server') return { ready: true, text: 'AI siap · proxy server', detail: transport.model };
+  if (transport.mode === 'direct') return { ready: true, text: 'AI siap · perangkat', detail: transport.model };
   return { ready: false, text: 'AI belum dikonfigurasi' };
 }
 
@@ -77,12 +82,25 @@ export async function aiStatus() {
   return describeStatus(await resolveTransport());
 }
 
+function errorText(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value.message === 'string') return value.message.trim();
+  if (typeof value.code === 'string') return value.code.trim();
+  try {
+    return JSON.stringify(value).slice(0, 400);
+  } catch {
+    return '';
+  }
+}
+
 async function readError(response) {
   const text = await response.text().catch(() => '');
   try {
     const data = JSON.parse(text);
     const detail = data?.error?.message || data?.error || data?.message;
-    if (typeof detail === 'string' && detail.trim()) return detail.trim();
+    const message = errorText(detail);
+    if (message) return message;
   } catch {
     // Not JSON: fall through to the raw body.
   }
@@ -101,24 +119,42 @@ async function* sseLines(stream) {
       buffer += decoder.decode(value, { stream: true });
       let index;
       while ((index = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, index).trim();
+        const line = buffer.slice(0, index).replace(/\r$/, '').trim();
         buffer = buffer.slice(index + 1);
         if (line) yield line;
       }
     }
+    const tail = buffer.trim();
+    if (tail) yield tail;
   } finally {
     reader.releaseLock?.();
   }
 }
 
-export async function streamChat({ messages, model, signal, onDelta }) {
+function userContent(text, images) {
+  if (!images?.length) return text;
+  return [
+    { type: 'text', text: text || 'Pakai gambar ini sebagai referensi visual.' },
+    ...images.map(image => ({ type: 'image_url', image_url: { url: image.dataUrl } })),
+  ];
+}
+
+// Earlier turns go out as text only: replaying every base64 photo would exceed
+// the proxy body limit after a couple of messages.
+function apiTurn(item) {
+  const text = typeof item.content === 'string' ? item.content.trim() : '';
+  const hadImage = item.images?.length || item.imageCount;
+  return { role: item.role, content: text || (hadImage ? 'Pengguna melampirkan gambar referensi.' : '') };
+}
+
+export async function streamChat({ messages, model, signal, onDelta, onReasoning }) {
   const transport = await resolveTransport();
   if (transport.mode === 'none') {
     throw new Error('Belum ada kunci AI. Buka Pengaturan AI dan isi base URL serta API key.');
   }
 
   let url;
-  let headers = { 'Content-Type': 'application/json' };
+  const headers = { 'Content-Type': 'application/json' };
   if (transport.mode === 'server') {
     url = 'api/ai/chat';
   } else {
@@ -126,57 +162,149 @@ export async function streamChat({ messages, model, signal, onDelta }) {
     headers.Authorization = `Bearer ${transport.apiKey}`;
   }
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: model || transport.model,
-      messages,
-      stream: true,
-      temperature: 0.7,
-    }),
-    signal,
-  });
-
-  if (!response.ok) throw new Error(await readError(response));
-
-  const type = response.headers.get('content-type') || '';
-
-  if (type.includes('application/json')) {
-    const data = await response.json();
-    const text = data?.choices?.[0]?.message?.content || data?.content || '';
-    if (text) onDelta?.(text);
-    return text;
+  const controller = new AbortController();
+  let stoppedByUser = false;
+  const stop = () => {
+    stoppedByUser = true;
+    controller.abort();
+  };
+  if (signal) {
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
   }
 
-  let full = '';
-  for await (const line of sseLines(response.body)) {
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
-    let parsed;
+  let silenceTimer = null;
+  let silenceError = null;
+  const watchSilence = () => {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => {
+      silenceError = new Error(`AI tidak mengirim data selama ${Math.round(SILENCE_LIMIT_MS / 1000)} detik. Coba lagi atau pilih permintaan yang lebih pendek.`);
+      controller.abort();
+    }, SILENCE_LIMIT_MS);
+  };
+  watchSilence();
+
+  try {
+    let response;
     try {
-      parsed = JSON.parse(payload);
-    } catch {
-      continue;
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: model || transport.model,
+          messages,
+          stream: true,
+          temperature: 0.7,
+        }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (silenceError) throw silenceError;
+      if (error?.name === 'AbortError') {
+        if (stoppedByUser) throw error;
+        throw new Error('Waktu tunggu habis sebelum AI menjawab. Coba lagi.');
+      }
+      throw error;
     }
-    const delta = parsed?.choices?.[0]?.delta?.content
-      ?? parsed?.choices?.[0]?.message?.content
-      ?? parsed?.delta
-      ?? '';
-    if (delta) {
-      full += delta;
-      onDelta?.(delta);
-    }
-  }
 
-  return full;
+    if (!response.ok) throw new Error(await readError(response));
+    if (!response.body) throw new Error('Penyedia AI mengirim respons tanpa isi.');
+
+    const type = response.headers.get('content-type') || '';
+    if (type.includes('application/json')) {
+      const data = await response.json();
+      const failure = errorText(data?.error);
+      if (failure) throw new Error(failure);
+      const text = data?.choices?.[0]?.message?.content || data?.content || '';
+      if (text) onDelta?.(text);
+      return { text: typeof text === 'string' ? text : '', reasoning: '', finishReason: null, notice: '' };
+    }
+
+    let text = '';
+    let reasoning = '';
+    let finishReason = null;
+    let notice = '';
+
+    try {
+      for await (const line of sseLines(response.body)) {
+        watchSilence();
+        // Proxy keep-alive comments and blank frames.
+        if (line.startsWith(':')) continue;
+        if (!line.startsWith('data:')) continue;
+
+        const payload = line.slice(5).trim();
+        if (!payload) continue;
+        if (payload === '[DONE]') break;
+
+        let parsed;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+
+        // The proxy reports its own timeouts as an SSE error frame so the chat
+        // can show a reason instead of an empty answer.
+        const failure = errorText(parsed?.error);
+        if (failure) throw new Error(failure);
+        if (typeof parsed?.warning === 'string' && parsed.warning.trim()) {
+          notice = parsed.warning.trim();
+          continue;
+        }
+
+        const choice = parsed?.choices?.[0];
+        if (!choice) continue;
+        const delta = choice.delta || choice.message || {};
+
+        const think = typeof delta.reasoning_content === 'string'
+          ? delta.reasoning_content
+          : typeof delta.reasoning === 'string'
+            ? delta.reasoning
+            : '';
+        if (think) {
+          reasoning += think;
+          onReasoning?.(think);
+        }
+
+        const chunk = typeof delta.content === 'string' ? delta.content : '';
+        if (chunk) {
+          text += chunk;
+          onDelta?.(chunk);
+        }
+
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+      }
+    } catch (error) {
+      if (silenceError) throw silenceError;
+      if (error?.name === 'AbortError') {
+        if (stoppedByUser) throw error;
+        throw new Error('Sambungan AI terputus sebelum jawaban selesai. Coba lagi.');
+      }
+      throw error;
+    }
+
+    return { text, reasoning, finishReason, notice };
+  } finally {
+    clearTimeout(silenceTimer);
+    signal?.removeEventListener?.('abort', stop);
+  }
+}
+
+function clampHistory(list) {
+  // Images stay in memory for the current session only; persisting base64
+  // photos would fill the localStorage quota after a couple of messages.
+  return list.slice(-MAX_HISTORY).map(item => {
+    if (!item.images?.length) return item;
+    const { images, ...rest } = item;
+    return { ...rest, imageCount: images.length };
+  });
 }
 
 export function readHistory() {
   try {
     const list = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
-    return Array.isArray(list) ? list.filter(item => item && typeof item.content === 'string') : [];
+    if (!Array.isArray(list)) return [];
+    return list.filter(item => item && typeof item.content === 'string' && !item.error);
   } catch {
     return [];
   }
@@ -185,7 +313,7 @@ export function readHistory() {
 export function writeHistory(messages) {
   const trimmed = messages.slice(-MAX_HISTORY);
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(clampHistory(trimmed)));
   } catch {
     // Ignore quota errors; the conversation still works in memory.
   }
@@ -198,6 +326,72 @@ export function clearHistory() {
   } catch {
     // Nothing to clear.
   }
+}
+
+// --- Uploaded skills -------------------------------------------------------
+
+function skillId(name) {
+  const stem = String(name || 'skill')
+    .toLowerCase()
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'skill';
+  return `up-${stem}-${Date.now().toString(36)}`;
+}
+
+export function readUploadedSkills() {
+  try {
+    const list = JSON.parse(localStorage.getItem(SKILLS_KEY) || '[]');
+    if (!Array.isArray(list)) return [];
+    return list.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export function saveUploadedSkill(skill) {
+  const list = readUploadedSkills().filter(item => item.id !== skill.id);
+  list.unshift(skill);
+  try {
+    localStorage.setItem(SKILLS_KEY, JSON.stringify(list));
+  } catch {
+    throw new Error('Penyimpanan browser penuh. Hapus skill lama dulu.');
+  }
+  return list;
+}
+
+export function deleteUploadedSkill(id) {
+  const list = readUploadedSkills().filter(item => item.id !== id);
+  try {
+    localStorage.setItem(SKILLS_KEY, JSON.stringify(list));
+  } catch {
+    // Nothing else to do; the removed skill stays out of this session.
+  }
+  return list;
+}
+
+export function createUploadedSkill(fileName, text) {
+  const body = String(text || '').slice(0, MAX_SKILL_BYTES).trim();
+  if (!body) throw new Error('Berkas skill kosong.');
+
+  const stem = String(fileName || 'skill').replace(/\.[^.]+$/, '').trim() || 'Skill';
+  const name = stem.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').slice(0, 48);
+  const description = body
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(line => line && !line.startsWith('#') && !line.startsWith('---') && !line.includes(':'))
+    || 'Skill yang kamu unggah.';
+
+  return {
+    id: skillId(fileName),
+    name,
+    group: 'Unggahan',
+    description: description.slice(0, 140),
+    text: body,
+    uploaded: true,
+    size: body.length,
+  };
 }
 
 const CODE_FENCE = /```([a-zA-Z0-9+#-]*)\n([\s\S]*?)```/g;
@@ -240,15 +434,21 @@ Aturan keras:
 5. Dilarang: import, require, fetch, document, window, Image dari URL luar.
 6. Jangan mendeklarasikan ulang ctx, t, W, H, D, P, atau FPS.
 
+Gambar lampiran dari pengguna:
+- Gambar adalah referensi visual: logo, poster, screenshot, atau moodboard.
+- Kamu tidak bisa menyisipkan file gambar ke canvas. Terjemahkan isinya lewat warna, bentuk,
+  tipografi, dan komposisi.
+- Sebutkan singkat penggantian yang kamu lakukan bila elemen foto tidak bisa ditiru persis.
+
 Format jawaban:
 - Satu blok kode JavaScript yang siap ditempel, lalu maksimal tiga kalimat penjelasan.
 - Blok kode pertama harus lengkap dan bisa dirender tanpa edit.`;
 
-export function buildMessages({ skills, history, currentCode, userText }) {
+export function buildMessages({ skills, history, currentCode, userText, images = [] }) {
   const parts = [BASE_PROMPT];
 
   for (const skill of skills) {
-    parts.push(`\n--- SKILL: ${skill.name} ---\n${skill.text.trim()}`);
+    parts.push(`\n--- SKILL: ${skill.name} ---\nIkuti aturan dan gaya di bawah ini bila relevan.\n${skill.text.trim()}`);
   }
 
   if (currentCode && currentCode.trim()) {
@@ -256,6 +456,11 @@ export function buildMessages({ skills, history, currentCode, userText }) {
   }
 
   const system = { role: 'system', content: parts.join('\n') };
-  const turns = history.slice(-16).map(item => ({ role: item.role, content: item.content }));
-  return [system, ...turns, { role: 'user', content: userText }];
+  const turns = history
+    .filter(item => item && !item.error && ['user', 'assistant'].includes(item.role))
+    .filter(item => (typeof item.content === 'string' && item.content.trim()) || item.images?.length || item.imageCount)
+    .slice(-16)
+    .map(apiTurn);
+
+  return [system, ...turns, { role: 'user', content: userContent(userText, images) }];
 }

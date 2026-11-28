@@ -36,7 +36,8 @@ node server.js
 - **BLok `/* meta {...} */`** untuk menentukan durasi, FPS, rasio, dan resolusi langsung dari kode
 - **Remotion-style runtime**: `interpolate`, `spring`, `Easing`, `Sequence`, `random` tersedia langsung di composition tanpa React
 - **AI Chatku**: chat yang menulis composition, lalu satu tombol untuk memasang kodenya atau langsung merendernya
-- **Skill library** untuk AI: Remotion inti, timing & easing, layout video, multi-scene, canvas 2D
+- **Lampiran gambar di chat**: kirim poster, screenshot, atau moodboard sebagai referensi visual; gambar dikompres di browser sebelum dikirim
+- **Skill library** untuk AI: Remotion inti, timing & easing, layout video, multi-scene, canvas 2D, plus skill `.md` hasil unduhan yang bisa diunggah dari tab AI
 - Panel props otomatis dari blok `/* props [...] */`
 - Render MP4 di browser dengan resolusi, rasio, kualitas, FPS, dan durasi yang bisa diatur
 - Audio opsional dengan loop, di-decode dan di-encode di browser
@@ -81,7 +82,9 @@ Set kunci di berkas `.env` (diabaikan git) atau variabel lingkungan:
 | `AI_API_KEY` | Kunci penyedia AI |
 | `AI_BASE_URL` | Endpoint OpenAI-compatible milik penerbit kunci, tanpa `/` di akhir |
 | `AI_MODEL` | Default `deepseek-v4.1-flash-1017` |
-| `AI_TIMEOUT_MS` | Batas waktu permintaan, default 120000 (otomatis 55000 di Vercel) |
+| `AI_TIMEOUT_MS` | Batas waktu satu permintaan, default 120000 (otomatis 55000 di Vercel) |
+| `AI_CONNECT_TIMEOUT_MS` | Batas tunggu jawaban pertama, default 45000 |
+| `AI_IDLE_TIMEOUT_MS` | Batas jeda antar potongan jawaban, default 60000 |
 
 Contoh `.env` ada di [.env.example](.env.example).
 
@@ -97,6 +100,17 @@ Endpoint yang dipakai aplikasi:
 - `POST /api/ai/chat` → proxy streaming SSE ke `{AI_BASE_URL}/chat/completions`
 
 Tanpa server (misalnya di aplikasi Android), isi **Pengaturan AI** di dalam aplikasi: base URL, kunci, dan model. Kunci disimpan di `localStorage` perangkat dan dikirim langsung ke penyedia.
+
+### Gambar dan skill di chat
+
+- Tombol gambar di composer menerima PNG, JPEG, WebP, atau GIF (maksimal 3 gambar, 12 MB per berkas). Gambar diperkecil ke sisi terpanjang 1024 px di browser, lalu dikirim sebagai bagian pesan, jadi model yang dipakai harus mendukung input gambar.
+- Tombol **Skill AI** di bawah composer membuka daftar skill. Nyalakan yang relevan, atau unggah berkas `.md`/`.txt` (maksimal 64 KB) seperti skill Remotion hasil unduhan. Skill unggahan disimpan di `localStorage` perangkat.
+
+### Kalau permintaan berjalan lama
+
+- Proxy mengirim keep-alive setiap 15 detik dan memakai batas waktu bertahap: koneksi, jeda antar potongan, dan total permintaan.
+- Saat batas waktu atau sambungan habis, chat menampilkan alasannya dan menyimpan jawaban yang sudah tampil. Tidak ada lagi gelembung jawaban kosong.
+- Bila model hanya mengirim proses berpikir tanpa isi jawaban, proses berpikir itu yang ditampilkan, dengan catatan bahwa jawaban akhirnya kosong.
 
 ## Aplikasi Android (Capacitor)
 

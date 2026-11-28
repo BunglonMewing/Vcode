@@ -234,42 +234,49 @@
     </section>
 
     <!-- AI CHAT -->
-    <section class="page" id="page-ai" hidden>
-      <section class="card card--accent">
-        <div class="card__head">
-          <h2 class="card__title"><span class="ms" aria-hidden="true">smart_toy</span> AI Chatku</h2>
-          <span class="engine engine--sm" id="aiStatus">Memeriksa AI…</span>
-        </div>
-        <p class="body">Tulis apa yang kamu mau. AI menulis composition JavaScript-nya, lalu kode itu bisa langsung dirender jadi video di perangkat ini.</p>
-        <div class="button-row">
-          <button class="btn btn--outlined" id="aiConfigure" type="button"><span class="ms" aria-hidden="true">settings</span> Pengaturan AI</button>
-          <button class="btn btn--text" id="chatClear" type="button"><span class="ms" aria-hidden="true">delete_sweep</span> Hapus riwayat</button>
-        </div>
-        <p class="support" id="aiSetupHint" hidden>Belum ada kunci AI. Isi base URL dan API key di Pengaturan AI. Kunci hanya disimpan di perangkat ini.</p>
-      </section>
-
+    <section class="page page--ai" id="page-ai" hidden>
       <section class="card card--chat" aria-labelledby="chatHeading">
-        <h2 class="card__title" id="chatHeading"><span class="ms" aria-hidden="true">forum</span> Percakapan</h2>
+        <header class="chat-head">
+          <div class="chat-head__lead">
+            <h2 class="visually-hidden" id="chatHeading">Percakapan AI</h2>
+            <span class="engine engine--sm" id="aiStatus">Memeriksa AI…</span>
+          </div>
+          <div class="chat-head__actions">
+            <button class="icon-btn" id="aiConfigure" type="button" title="Pengaturan AI" aria-label="Pengaturan AI"><span class="ms" aria-hidden="true">settings</span></button>
+            <button class="icon-btn icon-btn--error" id="chatClear" type="button" title="Hapus riwayat" aria-label="Hapus riwayat"><span class="ms" aria-hidden="true">delete_sweep</span></button>
+          </div>
+        </header>
+
+        <div class="banner chat-setup" id="aiSetupHint" hidden>
+          <span class="ms" aria-hidden="true">key</span>
+          <span>Belum ada kunci AI. Isi base URL dan API key di Pengaturan AI. Kunci hanya disimpan di perangkat ini.</span>
+        </div>
 
         <div class="chat" id="chatLog" role="log" aria-live="polite"></div>
 
-        <form class="composer" id="chatForm">
-          <div class="text-field composer__field">
-            <textarea id="chatInput" rows="1" placeholder=" " aria-label="Tulis permintaan"></textarea>
-            <label for="chatInput">Minta composition…</label>
+        <div class="composer-dock">
+          <div class="quick-row" id="aiQuick" role="group" aria-label="Contoh permintaan"></div>
+
+          <div class="attach-list" id="attachList" hidden></div>
+
+          <form class="composer" id="chatForm">
+            <input type="file" id="chatImage" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+            <button class="icon-btn composer__attach" id="chatAttach" type="button" title="Lampirkan gambar" aria-label="Lampirkan gambar"><span class="ms" aria-hidden="true">image</span></button>
+            <div class="text-field composer__field">
+              <textarea id="chatInput" rows="1" placeholder=" " aria-label="Tulis permintaan"></textarea>
+              <label for="chatInput">Minta composition…</label>
+            </div>
+            <button class="icon-btn composer__send" id="chatSend" type="submit" aria-label="Kirim" title="Kirim"><span class="ms" aria-hidden="true">send</span></button>
+            <button class="icon-btn composer__stop" id="chatStop" type="button" hidden aria-label="Hentikan" title="Hentikan"><span class="ms" aria-hidden="true">stop_circle</span></button>
+          </form>
+
+          <div class="composer-meta">
+            <button class="link-btn" id="skillSummary" type="button" aria-haspopup="dialog">
+              <span class="ms" aria-hidden="true">auto_awesome</span>
+              <span id="skillSummaryText">Skill AI</span>
+            </button>
+            <span class="support composer-hint">Enter kirim · Shift+Enter baris baru</span>
           </div>
-          <button class="icon-btn composer__send" id="chatSend" type="submit" aria-label="Kirim" title="Kirim"><span class="ms" aria-hidden="true">send</span></button>
-          <button class="btn btn--text" id="chatStop" type="button" hidden><span class="ms" aria-hidden="true">stop_circle</span> Stop</button>
-        </form>
-
-        <div class="setting setting--tight">
-          <div class="setting__label">Skill yang dipakai AI</div>
-          <div class="chips" id="skillChips" role="group" aria-label="Skill"></div>
-        </div>
-
-        <div class="setting setting--tight">
-          <div class="setting__label">Mulai cepat</div>
-          <div class="chips" id="aiQuick" role="group" aria-label="Contoh permintaan"></div>
         </div>
       </section>
     </section>
@@ -308,7 +315,7 @@
         <div class="card__head">
           <h2 class="card__title" id="docsHeading"><span class="ms" aria-hidden="true">menu_book</span> Dokumentasi</h2>
         </div>
-        <p class="support">Referensi penulisan composition. Salin Markdown atau unduh SKILL.md untuk dipakai sebagai skill oleh AI agent.</p>
+        <p class="support">Referensi penulisan composition. Salin Markdown atau unduh SKILL.md untuk dipakai sebagai skill oleh AI agent. Skill hasil unduhan bisa diunggah lagi di tab AI lewat tombol <strong>Skill AI</strong>.</p>
         <div class="button-row">
           <button class="btn btn--outlined" id="copyDocs" type="button"><span class="ms" aria-hidden="true">content_copy</span> Salin Markdown</button>
           <a class="btn btn--filled" href="SKILL.md" download="SKILL.md"><span class="ms" aria-hidden="true">download</span> Unduh SKILL.md</a>
@@ -368,6 +375,26 @@
       <button class="btn btn--text" type="button" id="aiSave">Simpan</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="skillDialog">
+  <div class="dialog dialog--skills">
+    <div class="dialog__head">
+      <h2 class="dialog__title">Skill untuk AI</h2>
+      <button class="icon-btn" id="skillClose" type="button" aria-label="Tutup" title="Tutup"><span class="ms" aria-hidden="true">close</span></button>
+    </div>
+    <p class="dialog__text">Skill menambah aturan gaya saat AI menulis composition. Nyalakan yang relevan dengan video yang kamu buat.</p>
+    <div class="skill-list" id="skillList"></div>
+    <div class="skill-upload">
+      <input type="file" id="skillFile" accept=".md,.markdown,.txt,text/markdown,text/plain" multiple hidden>
+      <button class="btn btn--outlined" id="skillPick" type="button"><span class="ms" aria-hidden="true">upload_file</span> Unggah skill</button>
+      <p class="support">Berkas .md atau .txt, maksimal 64 KB per skill. Skill Remotion hasil unduhan bisa langsung dipakai.</p>
+    </div>
+    <div class="dialog__actions">
+      <a class="btn btn--text" href="skills/remotion.md" download><span class="ms" aria-hidden="true">download</span> Contoh skill</a>
+      <button class="btn btn--text" id="skillDone" type="button">Selesai</button>
+    </div>
+  </div>
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
