@@ -4,7 +4,10 @@
 const SETTINGS_KEY = 'codevideo.ai.v1';
 const HISTORY_KEY = 'codevideo.ai.chat.v1';
 const SKILLS_KEY = 'codevideo.ai.skills.v1';
-export const DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
+export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
+// Gateway menolak permintaan tanpa batas token bila saldo pas-pasan, dan model
+// reasoning tanpa batas bisa berpikir melewati batas waktu fungsi server.
+export const MAX_OUTPUT_TOKENS = 4096;
 export const MAX_SKILL_BYTES = 64 * 1024;
 const MAX_HISTORY = 40;
 // The proxy sends a keep-alive comment every 15 seconds, so silence longer than
@@ -341,6 +344,7 @@ export async function streamChat({ messages, model, signal, onDelta, onReasoning
     messages,
     stream: true,
     temperature: 0.7,
+    max_tokens: MAX_OUTPUT_TOKENS,
   });
 
   const connectMs = transport.mode === 'server' ? SERVER_CONNECT_MS : DIRECT_CONNECT_MS;
